@@ -37,6 +37,8 @@ RUN pip install --no-cache-dir -U pip && \
 
 COPY start.sh .
 COPY bot.py .
-RUN chmod +x start.sh
+
+# Strip Windows CRLF (\r) line endings and make start.sh executable
+RUN sed -i 's/\r$//' start.sh && chmod +x start.sh
 
 CMD ["./start.sh"]
