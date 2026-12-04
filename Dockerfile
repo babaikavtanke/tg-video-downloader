@@ -1,10 +1,10 @@
 # Stage 1: Grab the pre-compiled Alpine Telegram Bot API server binary
 FROM aiogram/telegram-bot-api:latest AS tg-api
 
-# Stage 2: Native Alpine Python runtime (100% compatible with Stage 1 binary)
+# Stage 2: Native Alpine Python runtime
 FROM python:3.11-alpine
 
-# Install ffmpeg, nodejs (v22 on Alpine), npm, git, curl, bash, and telegram-bot-api runtime libs
+# Install runtime dependencies + C++ headers required by Node 'canvas' package
 RUN apk add --no-cache \
     bash \
     curl \
@@ -16,14 +16,23 @@ RUN apk add --no-cache \
     libstdc++ \
     libgcc \
     openssl \
-    zlib
+    zlib \
+    build-base \
+    g++ \
+    pkgconf \
+    pixman-dev \
+    cairo-dev \
+    pango-dev \
+    libjpeg-turbo-dev \
+    giflib-dev
 
-# Copy the Alpine telegram-bot-api binary directly into Alpine
+# Copy the Alpine telegram-bot-api binary and verify it runs natively
 COPY --from=tg-api /usr/local/bin/telegram-bot-api /usr/local/bin/telegram-bot-api
+RUN /usr/local/bin/telegram-bot-api --version
 
-# Set up the automatic YouTube PO Token generator server (bgutil)
+# Clone the matching v1.2.2 tag of bgutil-ytdlp-pot-provider and compile it
 WORKDIR /opt
-RUN git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git && \
+RUN git clone --branch 1.2.2 --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git && \
     cd bgutil-ytdlp-pot-provider/server && \
     npm install && \
     npx tsc
@@ -31,13 +40,14 @@ RUN git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -U pip && \
+RUN sed -i 's/\r$//' requirements.txt && \
+    pip install --no-cache-dir -U pip && \
     pip install --no-cache-dir -U -r requirements.txt
 
 COPY start.sh .
 COPY bot.py .
 
-# Strip any Windows CRLF (\r) line endings and make start.sh executable
-RUN sed -i 's/\r$//' start.sh bot.py requirements.txt && chmod +x start.sh
+# Strip Windows CRLF (\r) line endings from all files and make start.sh executable
+RUN sed -i 's/\r$//' start.sh bot.py && chmod +x start.sh
 
 CMD ["./start.sh"]
