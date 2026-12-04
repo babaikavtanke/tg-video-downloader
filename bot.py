@@ -2,10 +2,10 @@ import os
 import re
 import uuid
 import glob
-import json
 import shutil
 import asyncio
 import threading
+from http.cookiejar import MozillaCookieJar
 from urllib.parse import urlparse, parse_qs, unquote
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import httpx
@@ -33,7 +33,7 @@ BROWSER_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/126.0.0.0 Safari/537.36"
     ),
-    "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
@@ -58,75 +58,83 @@ def start_health_server():
     server.serve_forever()
 
 
-# --- Helper: Resolve Yandex Video Preview Links ---
+# --- Helper: Resolve Yandex / ya.ru Video Preview Links ---
+def is_yandex_video_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    return (
+        ("yandex." in host or host == "ya.ru" or host.endswith(".ya.ru"))
+        and "/video/" in parsed.path
+    )
+
+
 async def resolve_yandex_preview(url: str) -> str:
     """
-    Converts Yandex video search/preview URLs (e.g., yandex.com/video/preview/123456)
-    into direct video stream URLs or underlying source URLs that yt-dlp supports.
+    Normalizes ya.ru/video/preview/<id> to yandex.ru/video/preview/<id>
+    and attempts to extract direct stream or third-party embed URLs.
     """
-    parsed = urlparse(url)
-    if "yandex." not in parsed.netloc or "/video/" not in parsed.path:
-        return url
+    # Normalize ya.ru -> yandex.ru so yt-dlp's built-in YandexVideoPreviewIE recognizes it
+    normalized_url = re.sub(
+        r"^https?://(?:www\.)?ya\.ru/",
+        "https://yandex.ru/",
+        url,
+        flags=re.IGNORECASE,
+    )
 
-    # 1. Check if the original video URL is already inside query parameters
+    parsed = urlparse(normalized_url)
     qs = parse_qs(parsed.query)
-    for key in ("url", "source", "video_url", "text"):
+    for key in ("url", "source", "video_url"):
         if key in qs and qs[key][0].startswith(("http://", "https://")):
             return unquote(qs[key][0])
 
-    # 2. Extract the numeric/alphanumeric filmId from /video/preview/<id> or ?filmId=<id>
-    film_id = None
-    match = re.search(r"/video/preview/([a-zA-Z0-9_-]+)", parsed.path)
-    if match:
-        film_id = match.group(1)
-    elif "filmId" in qs:
-        film_id = qs["filmId"][0]
-
-    # 3. Query Yandex's page & VHS stream API to find the real stream or external embed URL
-    async with httpx.AsyncClient(headers=BROWSER_HEADERS, follow_redirects=True, timeout=15) as client:
-        # Try Yandex's internal VHS stream config endpoint first if we have a film_id
-        if film_id:
-            vh_api_url = f"https://frontend.vh.yandex.ru/v23/player/{film_id}.json"
-            try:
-                vh_resp = await client.get(vh_api_url)
-                if vh_resp.status_code == 200:
-                    vh_data = vh_resp.json()
-                    content = vh_data.get("content", {})
-                    # Check for direct HLS/DASH streams inside content
-                    streams = content.get("streams", [])
-                    if streams and streams[0].get("url"):
-                        return streams[0]["url"]
-                    if content.get("stream_url"):
-                        return content["stream_url"]
-            except Exception:
-                pass
-
-        # Fallback: Fetch the Yandex preview HTML page and extract the embedded source or stream URL
+    # Load cookies.txt into httpx if present (helps bypass Yandex SmartCaptcha)
+    cookie_jar = None
+    if os.path.exists(COOKIES_FILE):
         try:
-            resp = await client.get(url)
-            html = resp.text
+            cj = MozillaCookieJar(COOKIES_FILE)
+            cj.load(ignore_discard=True, ignore_expires=True)
+            cookie_jar = cj
+        except Exception:
+            cookie_jar = None
 
-            # Look for direct HLS (.m3u8) or MP4 stream URLs hosted by Yandex VH
-            m3u8_match = re.search(r'(https://strm\.yandex\.ru/[^\s"\'<>\\]+\.m3u8[^\s"\'<>\\]*)', html)
+    try:
+        async with httpx.AsyncClient(
+            headers=BROWSER_HEADERS,
+            cookies=cookie_jar,
+            follow_redirects=True,
+            timeout=15,
+        ) as client:
+            resp = await client.get(normalized_url)
+            html = resp.text.replace("\\u0026", "&").replace("\\/", "/")
+
+            # 1. Check for direct Yandex HLS stream (.m3u8)
+            m3u8_match = re.search(
+                r'(https://strm\.yandex\.ru/[^\s"\'<>\\]+\.m3u8[^\s"\'<>\\]*)',
+                html,
+            )
             if m3u8_match:
-                return m3u8_match.group(1).replace("\\u0026", "&")
+                return m3u8_match.group(1)
 
-            # Look for frontend.vh.yandex.ru player URLs
-            vh_match = re.search(r'(https://frontend\.vh\.yandex\.ru/player/[^\s"\'<>\\]+)', html)
+            # 2. Check for frontend.vh.yandex.ru player URL
+            vh_match = re.search(
+                r'(https://frontend\.vh\.yandex\.ru/player/[a-zA-Z0-9_-]+)',
+                html,
+            )
             if vh_match:
-                return vh_match.group(1).replace("\\u0026", "&")
+                return vh_match.group(1)
 
-            # Look for external source URLs (YouTube, VK, OK.ru, Rutube, Dzen) embedded in the preview JSON
+            # 3. Check for embedded third-party video URLs (YouTube, VK, OK.ru, Rutube, Dzen, Mail.ru)
             ext_match = re.search(
-                r'"(?:clip_href|player_url|source_url|embed_url|url)"\s*:\s*"(https?://(?:www\.)?(?:youtube\.com|youtu\.be|vk\.com|vkvideo\.ru|ok\.ru|rutube\.ru|dzen\.ru)[^"\\]+)"',
+                r'(https?://(?:www\.|m\.)?(?:youtube\.com/watch\?[^\s"\'<>\\]+|youtu\.be/[^\s"\'<>\\]+|vk\.com/video[^\s"\'<>\\]+|vkvideo\.ru/video[^\s"\'<>\\]+|ok\.ru/video/[^\s"\'<>\\]+|rutube\.ru/video/[^\s"\'<>\\]+|dzen\.ru/video/watch/[^\s"\'<>\\]+))',
                 html,
             )
             if ext_match:
-                return ext_match.group(1).replace("\\u0026", "&").replace("\\/", "/")
-        except Exception:
-            pass
+                return ext_match.group(1)
+    except Exception:
+        pass
 
-    return url
+    # Fallback to normalized https://yandex.ru/video/preview/... for yt-dlp's native extractor
+    return normalized_url
 
 
 # --- Helper: Extract URL (Regex + Optional OpenRouter Fallback) ---
@@ -166,7 +174,7 @@ async def extract_url_from_text(text: str) -> str | None:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cookie_status = "Loaded (cookies.txt)" if os.path.exists(COOKIES_FILE) else "Auto PO-Token Mode"
     await update.message.reply_text(
-        f"Send me a video link from YouTube, Yandex Preview, TikTok, Instagram, X, or any supported site!\n\n"
+        f"Send me a video link from YouTube, Yandex Preview (ya.ru / yandex.ru), TikTok, Instagram, X, or any supported site!\n\n"
         f"• Max Upload Limit: {MAX_FILE_SIZE_MB} MB (Local Bot API active)\n"
         f"• Auth Status: {cookie_status}\n"
         f"• To upload or refresh a cookies.txt file directly in Telegram, send the file with the caption /setcookies."
@@ -194,10 +202,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Please send a valid link starting with http:// or https://")
         return
 
-    # If the user sent a Yandex preview link, resolve it to its underlying video stream or host URL
-    if "yandex." in url and "/video/" in url:
-        resolved_url = await resolve_yandex_preview(url)
-        url = resolved_url
+    if is_yandex_video_url(url):
+        url = await resolve_yandex_preview(url)
 
     url_id = str(uuid.uuid4())[:8]
     url_cache[url_id] = url
