@@ -1,4 +1,4 @@
 python-telegram-bot>=21.0
 yt-dlp>=2025.05.22
-bgutil-ytdlp-pot-provider
+bgutil-ytdlp-pot-provider==1.2.2
 httpx
