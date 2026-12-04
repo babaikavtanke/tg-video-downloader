@@ -1,21 +1,22 @@
 # Stage 1: Grab the pre-compiled Telegram Bot API server binary
 FROM aiogram/telegram-bot-api:latest AS tg-api
 
-# Stage 2: Main Python + FFmpeg + Node.js runtime
+# Stage 2: Main Python + FFmpeg + Node.js 22 runtime
 FROM python:3.11-slim
 
-# Install ffmpeg, nodejs, git, and libraries needed by telegram-bot-api
+# Install curl, git, ffmpeg, and Node.js 22 (required by bgutil-ytdlp-pot-provider v2+)
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    ffmpeg \
-    nodejs \
-    npm \
-    git \
     curl \
     ca-certificates \
+    gnupg \
+    git \
+    ffmpeg \
     libssl-dev \
     zlib1g-dev \
     libstdc++6 && \
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
+    apt-get install -y --no-install-recommends nodejs && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy the telegram-bot-api binary from Stage 1
