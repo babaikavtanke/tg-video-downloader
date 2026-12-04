@@ -23,12 +23,11 @@ OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
 
 DOWNLOAD_DIR = "/app/downloads"
 COOKIES_FILE = "/app/cookies.txt"
-# Render Free Tier has 512 MB RAM and shared ephemeral disk; 350 MB keeps it from crashing
 MAX_FILE_SIZE_MB = int(os.environ.get("MAX_FILE_SIZE_MB", "350"))
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 url_cache = {}
-download_semaphore = asyncio.Semaphore(1)  # 1 download at a time to protect 512MB RAM
+download_semaphore = asyncio.Semaphore(1)
 
 
 # --- Render Port Health Check Server ---
@@ -71,9 +70,11 @@ async def extract_url_from_text(text: str) -> str | None:
                         ],
                     },
                 )
-                candidate = resp.json()["choices"][0]["message"]["content"].strip()
-                if candidate.startswith(("http://", "https://")):
-                    return candidate
+                data = resp.json()
+                if "choices" in data and data["choices"]:
+                    candidate = data["choices"][0]["message"]["content"].strip()
+                    if candidate.startswith(("http://", "https://")):
+                        return candidate
         except Exception:
             pass
     return None
@@ -81,13 +82,12 @@ async def extract_url_from_text(text: str) -> str | None:
 
 # --- Telegram Handlers ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    cookie_status = "✅ Loaded" if os.path.exists(COOKIES_FILE) else "🤖 Auto PO-Token Mode"
+    cookie_status = "Loaded (cookies.txt)" if os.path.exists(COOKIES_FILE) else "Auto PO-Token Mode"
     await update.message.reply_text(
-        f"👋 Send me a video link from YouTube, TikTok, Instagram, X, or any supported site!\n\n"
-        f"• **Max Upload Limit:** {MAX_FILE_SIZE_MB} MB (Local Bot API active)\n"
-        f"• **Auth Status:** {cookie_status}\n"
-        f"• To upload or refresh a `cookies.txt` file directly in Telegram, send the file with the caption `/setcookies`.",
-        parse_mode="Markdown",
+        f"Send me a video link from YouTube, TikTok, Instagram, X, or any supported site!\n\n"
+        f"• Max Upload Limit: {MAX_FILE_SIZE_MB} MB (Local Bot API active)\n"
+        f"• Auth Status: {cookie_status}\n"
+        f"• To upload or refresh a cookies.txt file directly in Telegram, send the file with the caption /setcookies."
     )
 
 
@@ -99,12 +99,11 @@ async def handle_cookies_upload(update: Update, context: ContextTypes.DEFAULT_TY
 
     if caption == "/setcookies" or (doc.file_name and "cookie" in doc.file_name.lower()):
         tg_file = await context.bot.get_file(doc.file_id)
-        # In --local mode, file_path is already a local path on disk, or we can download it
         if tg_file.file_path and os.path.exists(tg_file.file_path):
             shutil.copy(tg_file.file_path, COOKIES_FILE)
         else:
             await tg_file.download_to_drive(COOKIES_FILE)
-        await update.message.reply_text("✅ `cookies.txt` updated! Future downloads will use it.", parse_mode="Markdown")
+        await update.message.reply_text("✅ cookies.txt updated! Future downloads will use it.")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -145,10 +144,8 @@ def download_media(url: str, quality: str, output_base: str) -> str:
         "no_warnings": True,
         "noplaylist": True,
         "max_filesize": MAX_FILE_SIZE_MB * 1024 * 1024,
-        # Point yt-dlp to the local automatic PO-Token server on port 4416
         "extractor_args": {
             "youtubepot-bgutilhttp": {"base_url": ["http://127.0.0.1:4416"]},
-            "youtube": {"player_client": ["mweb", "web", "tv"]},
         },
     }
 
@@ -185,7 +182,11 @@ def download_media(url: str, quality: str, output_base: str) -> str:
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         ydl.extract_info(url, download=True)
 
-    matches = glob.glob(f"{output_base}.*")
+    # Filter out incomplete .part or .ytdl files
+    matches = [
+        f for f in glob.glob(f"{output_base}.*")
+        if not f.endswith((".part", ".ytdl"))
+    ]
     if not matches:
         raise FileNotFoundError("Media file could not be downloaded (or exceeded the size limit).")
     return matches[0]
@@ -222,7 +223,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await query.edit_message_text(f"📤 Uploading ({file_size_mb:.1f} MB) to Telegram...")
 
-            # Because local_mode=True is enabled, passing open(file_path, 'rb') or file_path works smoothly
             with open(file_path, "rb") as media_file:
                 if quality == "audio" or file_path.endswith(".mp3"):
                     await context.bot.send_audio(
@@ -242,10 +242,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.delete_message()
 
         except Exception as e:
+            # Avoid parse_mode="Markdown" here so unescaped characters in yt-dlp errors never crash edit_message_text
             await query.edit_message_text(
-                f"❌ Download failed:\n`{str(e)[:300]}`\n\n"
-                "Tip: If YouTube blocked this datacenter IP, send a `cookies.txt` file to the bot with caption `/setcookies`.",
-                parse_mode="Markdown",
+                f"❌ Download failed:\n{str(e)[:300]}\n\n"
+                "Tip: If YouTube blocked this datacenter IP, send a cookies.txt file to the bot with caption /setcookies."
             )
         finally:
             for f in glob.glob(f"{output_base}*"):
@@ -255,22 +255,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pass
 
 
-async def post_init(application: Application):
-    # Log out from public api.telegram.org once if needed; ignore if already running on local server
-    try:
-        async with httpx.AsyncClient(timeout=5) as client:
-            await client.get(f"http://127.0.0.1:8081/bot{BOT_TOKEN}/getMe")
-    except Exception as e:
-        print(f"Warning checking local API: {e}")
-
-
 def main():
     if not BOT_TOKEN:
         raise ValueError("BOT_TOKEN environment variable is missing!")
 
     threading.Thread(target=start_health_server, daemon=True).start()
 
-    # Point python-telegram-bot to our internal Local Bot API server on port 8081
     app = (
         Application.builder()
         .token(BOT_TOKEN)
@@ -279,7 +269,6 @@ def main():
         .local_mode(True)
         .read_timeout(600)
         .write_timeout(600)
-        .post_init(post_init)
         .build()
     )
 
