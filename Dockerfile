@@ -1,29 +1,25 @@
-# Stage 1: Grab the pre-compiled Telegram Bot API server binary AND its musl libraries
+# Stage 1: Grab the pre-compiled Alpine Telegram Bot API server binary
 FROM aiogram/telegram-bot-api:latest AS tg-api
 
-# Stage 2: Main Python + FFmpeg + Node.js 22 runtime
-FROM python:3.11-slim
+# Stage 2: Native Alpine Python runtime (100% compatible with Stage 1 binary)
+FROM python:3.11-alpine
 
-# Install curl, git, ffmpeg, and Node.js 22
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
+# Install ffmpeg, nodejs (v22 on Alpine), npm, git, curl, bash, and telegram-bot-api runtime libs
+RUN apk add --no-cache \
+    bash \
     curl \
     ca-certificates \
-    gnupg \
     git \
-    ffmpeg && \
-    curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
-    apt-get install -y --no-install-recommends nodejs && \
-    rm -rf /var/lib/apt/lists/*
+    ffmpeg \
+    nodejs \
+    npm \
+    libstdc++ \
+    libgcc \
+    openssl \
+    zlib
 
-# Copy the telegram-bot-api binary AND its Alpine musl dynamic linker/libraries
+# Copy the Alpine telegram-bot-api binary directly into Alpine
 COPY --from=tg-api /usr/local/bin/telegram-bot-api /usr/local/bin/telegram-bot-api
-COPY --from=tg-api /lib/ld-musl-*.so.1 /lib/
-COPY --from=tg-api /usr/lib/libstdc++.so.6* /usr/lib/
-COPY --from=tg-api /usr/lib/libgcc_s.so.1* /usr/lib/
-COPY --from=tg-api /lib/libcrypto.so.* /lib/
-COPY --from=tg-api /lib/libssl.so.* /lib/
-COPY --from=tg-api /lib/libz.so.* /lib/
 
 # Set up the automatic YouTube PO Token generator server (bgutil)
 WORKDIR /opt
@@ -41,7 +37,7 @@ RUN pip install --no-cache-dir -U pip && \
 COPY start.sh .
 COPY bot.py .
 
-# Strip Windows CRLF (\r) line endings and make start.sh executable
+# Strip any Windows CRLF (\r) line endings and make start.sh executable
 RUN sed -i 's/\r$//' start.sh bot.py requirements.txt && chmod +x start.sh
 
 CMD ["./start.sh"]
